@@ -6,6 +6,7 @@ export interface ChatRequest {
   question: string;
   conversationId?: string;
   audience?: UserAudience;
+  previousQuestion?: string;
 }
 
 export interface ChatResponse {

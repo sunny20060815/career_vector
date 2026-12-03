@@ -9,6 +9,7 @@ import { DataMethods } from "@/components/data-methods";
 import { FeedbackPanel } from "@/components/feedback-panel";
 import { SkillGlobe } from "@/components/skill-globe";
 import { getSessionIdentity } from "@/lib/auth-session";
+import { GUEST_ACCESS_ENABLED } from "@/lib/guest-access";
 import { buildEvidencePreview, buildSuggestedQuestions, type EvidencePreview } from "@/lib/career-presentation";
 import { decodeChatStream } from "@/lib/chat-stream";
 import { createBrowserSupabaseClient } from "@/lib/supabase/browser";
@@ -66,8 +67,8 @@ export function CareerWorkbench() {
   }, []);
 
   useEffect(() => {
-    if (localPreview) {
-      setUserIdentity("本地预览模式");
+    if (localPreview || GUEST_ACCESS_ENABLED) {
+      setUserIdentity(GUEST_ACCESS_ENABLED ? "游客模式" : "本地预览模式");
       setAuthChecked(true);
       return;
     }
@@ -129,6 +130,7 @@ export function CareerWorkbench() {
   }
 
   async function loadConversations() {
+    if (GUEST_ACCESS_ENABLED) return;
     const response = await fetch("/api/conversations");
     if (!response.ok) return;
     const payload = (await response.json()) as { conversations: Conversation[] };
@@ -136,6 +138,7 @@ export function CareerWorkbench() {
   }
 
   async function chooseConversation(id: string) {
+    if (GUEST_ACCESS_ENABLED) return;
     const response = await fetch(`/api/conversations/${id}`);
     if (!response.ok) return;
     const payload = (await response.json()) as { messages: Array<UiMessage & { evidence?: ChatResponse["evidence"] }> };
@@ -179,7 +182,8 @@ export function CareerWorkbench() {
     setQuestion("");
     setMessages((current) => [...current, { id: crypto.randomUUID(), role: "user", content: submitted }]);
     try {
-      const response = await fetch("/api/chat", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ question: submitted, conversationId, audience }) });
+      const previousQuestion = GUEST_ACCESS_ENABLED ? [...messages].reverse().find((m) => m.role === "user")?.content : undefined;
+      const response = await fetch("/api/chat", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ question: submitted, conversationId: GUEST_ACCESS_ENABLED ? undefined : conversationId, audience, previousQuestion }) });
       if (!response.ok || !response.body) {
         const payload = (await response.json()) as { error?: string };
         throw new Error(payload.error ?? "咨询失败");
@@ -233,11 +237,11 @@ export function CareerWorkbench() {
           <div className="mt-2 min-h-0 flex-1 overflow-y-auto px-3 pb-3">
             <div className="flex flex-col gap-1">
               {visibleConversations.map((item) => <button key={item.id} title={item.title} onClick={() => void chooseConversation(item.id)} className={`group flex h-11 min-w-0 items-center gap-2 border-l px-3 text-left text-sm transition ${item.id === conversationId ? "border-[#4e9ddd] bg-[#0d355c] text-white" : "border-transparent text-[#708fa8] hover:bg-[#072541] hover:text-[#d8e0e7]"}`} type="button"><MessageSquareText size={13} className="shrink-0 opacity-60" /><span className="truncate">{item.title}</span></button>)}
-              {!conversations.length && <p className="px-3 py-3 text-xs leading-5 text-[#465f73]">{audience === "curriculum_designer" ? "新的方案诊断将在这里留存。" : "新的职业规划将在这里留存。"}</p>}
+              {!conversations.length && <p className="px-3 py-3 text-xs leading-5 text-[#465f73]">{GUEST_ACCESS_ENABLED ? "游客咨询仅在当前页面保留，刷新后清空。" : audience === "curriculum_designer" ? "新的方案诊断将在这里留存。" : "新的职业规划将在这里留存。"}</p>}
               {conversations.length > 7 && <button onClick={() => setHistoryExpanded((value) => !value)} className="mt-2 flex h-9 items-center justify-center gap-1 border border-[#1a4a72] text-xs text-[#5f809b] transition hover:border-[#6a879f] hover:text-[#b4c4d1]" type="button">{historyExpanded ? "收起历史记录" : `展开其余 ${conversations.length - 7} 条`}<ChevronRight size={13} className={`transition ${historyExpanded ? "-rotate-90" : "rotate-90"}`} /></button>}
             </div>
           </div>
-          <div className="border-t border-[#153b57] p-4"><div className="flex items-center gap-2 text-xs text-[#7f9caf]"><CircleCheck size={14} className="text-[#73c6ff]" /><span className="truncate">{userIdentity ?? "等待登录"}</span></div>{userIdentity && <button onClick={() => void signOut()} className="mt-3 flex items-center gap-2 text-xs text-[#c78a70] transition hover:text-[#f2a17d]" type="button"><LogOut size={13} />退出登录</button>}</div>
+          <div className="border-t border-[#153b57] p-4"><div className="flex items-center gap-2 text-xs text-[#7f9caf]"><CircleCheck size={14} className="text-[#73c6ff]" /><span className="truncate">{userIdentity ?? "等待登录"}</span></div>{!GUEST_ACCESS_ENABLED && userIdentity && <button onClick={() => void signOut()} className="mt-3 flex items-center gap-2 text-xs text-[#c78a70] transition hover:text-[#f2a17d]" type="button"><LogOut size={13} />退出登录</button>}</div>
         </aside>
 
         <section className="relative flex min-h-0 min-w-0 flex-col overflow-hidden bg-[#03162a]/55">
@@ -284,12 +288,12 @@ export function CareerWorkbench() {
           <div className="flex items-center gap-2 px-5 pb-3 text-[11px] font-medium tracking-[0.12em] text-[#58768f]"><Clock3 size={13} />{audience === "curriculum_designer" ? "方案咨询记录" : "历史咨询"}</div>
           <div className="min-h-0 flex-1 overflow-y-auto px-3 pb-4">
             {conversations.map((item) => <button key={item.id} title={item.title} onClick={() => void chooseConversation(item.id)} className={`flex h-12 w-full min-w-0 items-center gap-2 border-l px-3 text-left text-sm ${item.id === conversationId ? "border-[#73c6ff] bg-[#0d355c] text-white" : "border-transparent text-[#7895aa]"}`} type="button"><MessageSquareText size={13} className="shrink-0 opacity-60" /><span className="truncate">{item.title}</span></button>)}
-            {!conversations.length && <p className="px-3 py-4 text-xs leading-6 text-[#587186]">{audience === "curriculum_designer" ? "新的方案诊断将在这里留存。" : "新的职业规划将在这里留存。"}</p>}
+            {!conversations.length && <p className="px-3 py-4 text-xs leading-6 text-[#587186]">{GUEST_ACCESS_ENABLED ? "游客咨询仅在当前页面保留，刷新后清空。" : audience === "curriculum_designer" ? "新的方案诊断将在这里留存。" : "新的职业规划将在这里留存。"}</p>}
           </div>
-          <div className="border-t border-[#173f5e] p-5"><div className="flex items-center gap-2 text-xs text-[#8aa4b7]"><CircleCheck size={14} className="text-[#73c6ff]" /><span className="truncate">{userIdentity ?? "等待登录"}</span></div>{userIdentity && <button onClick={() => void signOut()} className="mt-3 flex items-center gap-2 text-xs text-[#d19073]" type="button"><LogOut size={13} />退出登录</button>}</div>
+          <div className="border-t border-[#173f5e] p-5"><div className="flex items-center gap-2 text-xs text-[#8aa4b7]"><CircleCheck size={14} className="text-[#73c6ff]" /><span className="truncate">{userIdentity ?? "等待登录"}</span></div>{!GUEST_ACCESS_ENABLED && userIdentity && <button onClick={() => void signOut()} className="mt-3 flex items-center gap-2 text-xs text-[#d19073]" type="button"><LogOut size={13} />退出登录</button>}</div>
         </aside>
       </div>}
-      {authChecked && !userIdentity && <LoginOverlay />}
+      {authChecked && !GUEST_ACCESS_ENABLED && !userIdentity && <LoginOverlay />}
       {authChecked && userIdentity && audienceLoaded && !audience && <AudienceChooser onSelect={chooseAudience} />}
     </main>
   );

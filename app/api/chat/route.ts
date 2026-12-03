@@ -5,6 +5,8 @@ import { encodeChatStreamEvent } from "@/lib/chat-stream";
 import { planCareerQuestion, writeCareerAnswer } from "@/lib/deepseek";
 import { parseCareerQuestionFromCatalog, retrieveCareerEvidence } from "@/lib/evidence";
 import { mergeCareerQueryContext } from "@/lib/query";
+import { GUEST_ACCESS_ENABLED } from "@/lib/guest-access";
+import { acquireGuestSlot } from "@/lib/guest-rate-limit";
 import { createServerSupabaseClient } from "@/lib/supabase/server";
 import type { CareerQueryPlan } from "@/lib/career-plan";
 import type { ChatRequest, ChatResponse } from "@/types/api";
@@ -76,22 +78,28 @@ export async function POST(request: Request) {
   } catch {
     return errorResponse("请求格式无效", 400);
   }
+  if (!body || typeof body !== "object" || Array.isArray(body)) return errorResponse("请求格式无效", 400);
   const question = typeof body.question === "string" ? body.question.trim() : "";
   const audience = body.audience === "curriculum_designer" ? "curriculum_designer" : "individual";
   if (!question || question.length > 1600) return errorResponse("请输入 1 到 1600 个字符的问题", 400);
+  if (GUEST_ACCESS_ENABLED && body.conversationId) return errorResponse("游客模式不访问账号历史，请新建咨询", 403);
+  if (body.previousQuestion !== undefined && (typeof body.previousQuestion !== "string" || body.previousQuestion.length > 1600)) return errorResponse("上文格式无效", 400);
+  const release = GUEST_ACCESS_ENABLED ? acquireGuestSlot(request.headers) : () => {};
+  if (!release) return NextResponse.json({ error: "当前咨询较多，请稍后再试" }, { status: 429, headers: { "Retry-After": "60" } });
 
   const stream = new ReadableStream<Uint8Array>({
     start(controller) {
       const emit = (event: Parameters<typeof encodeChatStreamEvent>[0]) => controller.enqueue(encoder.encode(encodeChatStreamEvent(event)));
       void (async () => {
         try {
-          const supabase = await createServerSupabaseClient();
-          const { data: claimsData } = await supabase.auth.getClaims();
+          const supabase = GUEST_ACCESS_ENABLED ? null : await createServerSupabaseClient();
+          const claimsData = supabase ? (await supabase.auth.getClaims()).data : null;
           const userId = claimsData?.claims?.sub;
-          if (!userId) throw new Error("请先登录后再咨询");
+          if (!GUEST_ACCESS_ENABLED && !userId) throw new Error("请先登录后再咨询");
 
           let conversationId = body.conversationId;
           let previousQuery: ParsedCareerQuery | null = null;
+          if (supabase && userId) {
           if (conversationId) {
             const { data: conversation, error } = await supabase.from("conversations").select("id").eq("id", conversationId).single();
             if (error || !conversation) throw new Error("会话不存在或无权访问");
@@ -108,6 +116,10 @@ export async function POST(request: Request) {
           if (!conversationId) throw new Error("无法确定会话标识");
           const { error: userMessageError } = await supabase.from("messages").insert({ conversation_id: conversationId, user_id: userId, role: "user", content: question });
           if (userMessageError) throw new Error("无法保存提问");
+          } else {
+            conversationId = `guest-${crypto.randomUUID()}`;
+            if (body.previousQuestion) previousQuery = await parseCareerQuestionFromCatalog(body.previousQuestion);
+          }
 
           let query = mergeCareerQueryContext(await parseCareerQuestionFromCatalog(question), previousQuery);
           const queryPlan = await planCareerQuestion(question, query, audience);
@@ -148,15 +160,19 @@ export async function POST(request: Request) {
             answer = noData ? formatNoDataCareerAnswer(question, audience) : formatFallbackCareerAnswer(evidence, question);
             suggestedQuestions = buildSuggestedQuestions(evidence);
           }
+          if (supabase && userId) {
           const { error: assistantMessageError } = await supabase.from("messages").insert({ conversation_id: conversationId, user_id: userId, role: "assistant", content: answer, structured_query: query, evidence });
           if (assistantMessageError) throw new Error("无法保存回答");
           await supabase.from("conversations").update({ updated_at: new Date().toISOString() }).eq("id", conversationId);
+          }
+          if (!conversationId) throw new Error("无法确定会话标识");
           const response: ChatResponse = { conversationId, answer, suggestedQuestions, query, evidence, noData, audience };
           emit({ type: "complete", payload: response as unknown as Record<string, unknown> });
         } catch (error) {
           const message = error instanceof Error ? error.message : "服务暂时不可用";
           emit({ type: "error", payload: { message } });
         } finally {
+          release();
           controller.close();
         }
       })();
